@@ -1,6 +1,8 @@
+# Import json to save and load split chunks as a JSON file on disk
+import json
 # Import os to read environment variables (like GEMINI_API_KEY) and check file paths
 import os
-# Import time so we can add short pauses between LLM calls on free tier
+# Import time so we can add pauses between LLM calls and wait on rate limits
 import time
 # Import StringIO so pandas can read CSV text downloaded from the web from memory
 from io import StringIO
@@ -8,7 +10,11 @@ from io import StringIO
 import requests
 # Import pandas to search, filter, and inspect rows in the schedule CSV
 import pandas as pd
+# Import load_dotenv so Python loads key=value pairs from a local .env file into os.environ
+from dotenv import load_dotenv
 
+# Import Document so we can recreate LangChain Document objects from saved JSON chunks
+from langchain_core.documents import Document
 # Import PyPDFLoader to extract text page-by-page from the Bulletin PDF
 from langchain_community.document_loaders import PyPDFLoader
 # Import RecursiveCharacterTextSplitter to break long pages into overlapping chunks
@@ -26,49 +32,157 @@ from langchain_core.output_parsers import StrOutputParser
 # Import @tool so Gemini can call our Python function to inspect the class schedule
 from langchain_core.tools import tool
 
+# Load environment variables from .env into os.environ
+load_dotenv()
+
 # Top-level path to the PDF so you (or a grader) can swap it easily
-PDF_PATH = "../2020-21_Graduate_Bulletin.pdf"
+PDF_PATH = "2020-2021-graduate-bulletin.pdf"
+
+# File path where split chunks are saved/loaded so we don't re-chunk every run
+CHUNKS_CACHE_PATH = "./bulletin_chunks.json"
+
+# Directory path where Chroma saves the embedded vector database on disk
+CHROMA_PERSIST_DIR = "./chroma_sdsu_bulletin"
 
 # URL for Part 4 containing the Fall 2025 science/CS class schedule CSV
 SCHEDULE_URL = "https://eli.sdsu.edu/courses/spring26/cs668/assignments/sciences.csv"
 
 
-def build_vector_store(pdf_path: str) -> Chroma:
-    """Load a PDF, split it into overlapping chunks, and store free local embeddings in Chroma."""
-    # Check that the PDF exists at pdf_path before attempting to parse it
+def extract_text(content) -> str:
+    """Convert LangChain message content (string or list of block dicts) into clean text."""
+    # If content is already a string, return it directly
+    if isinstance(content, str):
+        return content
+    # If content is a list of blocks (e.g., [{'type': 'text', 'text': '...'}]), join text parts
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                parts.append(block.get("text", ""))
+            elif isinstance(block, str):
+                parts.append(block)
+        return "\n".join(p for p in parts if p).strip()
+    # Fallback to string conversion for any other type
+    return str(content)
+
+
+def invoke_with_retry(callable_fn, payload, max_retries: int = 4, base_wait: float = 12.0):
+    """Call a LangChain runnable (.invoke) and wait + retry automatically on 429 rate limits."""
+    # Try up to max_retries + 1 total attempts
+    for attempt in range(max_retries + 1):
+        try:
+            # Execute the model or chain call and return the result on success
+            return callable_fn.invoke(payload)
+        except Exception as exc:
+            # Lowercase error text to detect rate-limit / quota responses
+            err_text = str(exc).lower()
+            is_rate_limit = (
+                "429" in err_text
+                or "resource_exhausted" in err_text
+                or "rate limit" in err_text
+                or "quota" in err_text
+            )
+            # Re-raise if it is not a rate limit or retries are exhausted
+            if not is_rate_limit or attempt == max_retries:
+                raise
+            # Back off progressively so the 60-second quota window resets
+            wait_seconds = base_wait * (attempt + 1)
+            print(
+                f"[Rate Limit Retry {attempt + 1}/{max_retries}] "
+                f"Waiting {wait_seconds:.0f}s before retrying..."
+            )
+            time.sleep(wait_seconds)
+
+
+def save_chunks_to_json(chunks: list[Document], source_pdf: str, cache_path: str) -> None:
+    """Save split chunks and the source PDF path to JSON so future runs can reuse them."""
+    # Store source_pdf alongside chunks so we detect if PDF_PATH changes later
+    payload = {
+        "source_pdf": os.path.abspath(source_pdf),
+        "chunks": [
+            {"page_content": doc.page_content, "metadata": doc.metadata}
+            for doc in chunks
+        ],
+    }
+    # Write JSON payload to disk using UTF-8 encoding
+    with open(cache_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    print(f"[Part 2] Saved {len(chunks)} chunks to {cache_path}")
+
+
+def load_chunks_from_json(cache_path: str) -> tuple[str, list[Document]]:
+    """Load saved chunks and their recorded source PDF path from JSON."""
+    # Read saved JSON chunks from disk
+    with open(cache_path, "r", encoding="utf-8") as f:
+        payload = json.load(f)
+    # Extract recorded source PDF path
+    recorded_pdf = payload.get("source_pdf", "")
+    # Rebuild LangChain Document objects
+    docs = [
+        Document(page_content=item["page_content"], metadata=item.get("metadata", {}))
+        for item in payload.get("chunks", [])
+    ]
+    return recorded_pdf, docs
+
+
+def build_vector_store(
+    pdf_path: str,
+    chunks_cache_path: str = CHUNKS_CACHE_PATH,
+    persist_dir: str = CHROMA_PERSIST_DIR,
+) -> Chroma:
+    """Reuse saved chunks & Chroma DB if found for this PDF; otherwise build and save them."""
+    # Load free local embedding model once
+    embeddings = HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
+    # Resolve absolute path of current PDF_PATH
+    current_abs_pdf = os.path.abspath(pdf_path)
+
+    # Reuse saved chunks and persisted Chroma DB when available for the same PDF
+    if os.path.exists(chunks_cache_path) and os.path.isdir(persist_dir):
+        recorded_pdf, chunks = load_chunks_from_json(chunks_cache_path)
+        if recorded_pdf == current_abs_pdf:
+            print(
+                f"[Part 2] Found saved chunks ({len(chunks)}) and Chroma DB at {persist_dir}. "
+                "Skipping PDF parsing and chunking!"
+            )
+            return Chroma(
+                persist_directory=persist_dir,
+                embedding_function=embeddings,
+                collection_name="sdsu_bulletin",
+            )
+        else:
+            print(
+                f"[Part 2] PDF_PATH changed ({recorded_pdf} -> {current_abs_pdf}). "
+                "Rebuilding chunks and vector database..."
+            )
+
+    # Verify the PDF exists before parsing
     assert os.path.exists(pdf_path), f"PDF not found at: {pdf_path}. Update PDF_PATH at top."
 
-    # Create a PDF loader for the bulletin file
+    # Load all pages from the PDF
     loader = PyPDFLoader(pdf_path)
-    # Load all pages into a list of Document objects
     pages = loader.load()
-    # Print total page count so we can confirm the PDF loaded
-    print(f"[Part 2] Loaded {len(pages)} pages from {pdf_path}")
+    print(f"[Part 2] Saved chunks not found. Loaded {len(pages)} pages from {pdf_path}")
 
-    # Create a text splitter that produces ~1000-char chunks with 200-char overlap
+    # Split pages into ~1000-char chunks with 200-char overlap
     splitter = RecursiveCharacterTextSplitter(
-        chunk_size=1000,       # Maximum characters per chunk
-        chunk_overlap=200,     # Overlap between adjacent chunks to preserve sentence context
-        add_start_index=True,  # Store character position metadata
+        chunk_size=1000,
+        chunk_overlap=200,
+        add_start_index=True,
     )
-    # Split all pages into smaller chunks
     chunks = splitter.split_documents(pages)
-    # Print how many chunks were created
     print(f"[Part 2] Split PDF into {len(chunks)} chunks")
 
-    # Load a free, lightweight open-source embedding model locally (downloads once, then runs offline)
-    embeddings = HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
+    # Save chunks to JSON for future runs
+    save_chunks_to_json(chunks, pdf_path, chunks_cache_path)
 
-    # Build the Chroma vector database directly from all chunks with zero API quota limits
+    # Build and persist Chroma vector DB on disk
     vectorstore = Chroma.from_documents(
-        documents=chunks,                 # List of text chunks
-        embedding=embeddings,             # Free local embedding model
-        collection_name="sdsu_bulletin",  # Collection label inside Chroma
+        documents=chunks,
+        embedding=embeddings,
+        persist_directory=persist_dir,
+        collection_name="sdsu_bulletin",
     )
-
-    # Print confirmation message once all chunks are indexed
-    print("[Part 2] Finished building Chroma vector database with local embeddings.")
-    # Return the vector database
+    print(f"[Part 2] Saved Chroma vector database to {persist_dir}")
     return vectorstore
 
 
@@ -81,14 +195,11 @@ def evaluate_chunk_relevance(vectorstore: Chroma) -> None:
         "What is the policy on academic probation or disqualification?",
     ]
 
-    # Test each query and inspect the top 3 returned chunks
+    # Run each query and print top 3 matches
     for query in sample_queries:
-        # Return top 3 matching chunks with distance scores (lower score = closer meaning)
         matches = vectorstore.similarity_search_with_score(query, k=3)
-        # Print a divider line
         print("\n" + "=" * 75)
         print(f"[Part 2 Relevance Check] Query: {query}")
-        # Print rank, page number, distance score, and a short snippet for each result
         for rank, (doc, score) in enumerate(matches, start=1):
             page = doc.metadata.get("page", "?")
             preview = doc.page_content.replace("\n", " ")[:200]
@@ -97,7 +208,7 @@ def evaluate_chunk_relevance(vectorstore: Chroma) -> None:
 
 def create_rag_chain(llm: ChatGoogleGenerativeAI):
     """Build a prompt -> Gemini LLM -> string parser chain for grounded Q&A."""
-    # Instruct Gemini to answer ONLY from the retrieved PDF excerpts
+    # Instruct Gemini to answer ONLY from retrieved PDF excerpts
     prompt = ChatPromptTemplate.from_template(
         """You are an SDSU academic catalog assistant.
 Answer the student's question using ONLY the provided excerpts from the 2020-21 Graduate Bulletin.
@@ -111,7 +222,6 @@ Question:
 
 Answer:"""
     )
-    # Connect prompt -> Gemini model -> string output parser
     return prompt | llm | StrOutputParser()
 
 
@@ -132,40 +242,35 @@ def run_part3_rag(vectorstore: Chroma, llm: ChatGoogleGenerativeAI) -> None:
         },
     ]
 
-    # Run each question through retrieval + Gemini generation
+    # Evaluate each question against retrieved chunks
     for idx, item in enumerate(qa_pairs, start=1):
-        # Retrieve top 4 relevant chunks from Chroma
         docs = vectorstore.similarity_search(item["question"], k=4)
-        # Combine retrieved chunks with page numbers into one context string
         context = "\n\n---\n\n".join(
             f"[Page {d.metadata.get('page', '?')}] {d.page_content}" for d in docs
         )
-        # Ask Gemini to generate an answer strictly from those chunks
-        answer = rag_chain.invoke({"context": context, "question": item["question"]})
-        # Extract the page numbers of retrieved chunks
+        raw_answer = invoke_with_retry(
+            rag_chain,
+            {"context": context, "question": item["question"]},
+        )
+        answer = extract_text(raw_answer)
         pages = [d.metadata.get("page", "?") for d in docs]
 
-        # Print comparison output
         print("\n" + "=" * 75)
         print(f"[Part 3 Q{idx}] {item['question']}")
         print(f"RAG Answer   : {answer}")
         print(f"Ground Truth : {item['ground_truth']}")
         print(f"Pages Used   : {pages}")
-        # Small pause between LLM calls on free tier
-        time.sleep(1)
+        time.sleep(2)
 
 
 def load_schedule_csv(url: str) -> pd.DataFrame:
     """Download the class schedule CSV from the web and load it into a pandas DataFrame."""
-    # Download the CSV file over HTTP
+    # Download CSV from the SDSU web URL
     resp = requests.get(url, timeout=30)
-    # Raise an error if the web server returned a failure status
     resp.raise_for_status()
-    # Load CSV text into a pandas DataFrame
+    # Parse CSV into a pandas DataFrame and strip whitespace from column names
     df = pd.read_csv(StringIO(resp.text))
-    # Strip extra spaces from column names
     df.columns = [c.strip() for c in df.columns]
-    # Return the DataFrame
     return df
 
 
@@ -174,41 +279,47 @@ def run_part4_schedule_tool(llm: ChatGoogleGenerativeAI) -> None:
     # Download the schedule CSV once
     schedule_df = load_schedule_csv(SCHEDULE_URL)
     print(f"\n[Part 4] Loaded {len(schedule_df)} rows from {SCHEDULE_URL}")
+    print(f"[Part 4] Columns: {list(schedule_df.columns)}")
 
     @tool
     def query_class_schedule(keywords: str = "") -> str:
         """Search the Fall 2025 class schedule CSV by course, level, or instructor.
 
-        Examples: 'BIOL 100L', 'CS', 'Q Chen', 'CS 250 MATH 245 MATH 254 PHYS 196 STAT 250'.
+        Pass comma-separated terms (e.g., 'CS 250, MATH 245, MATH 254, PHYS 196, PHYS 196L, STAT 250')
+        or a single term (e.g., 'BIOL 100L', 'Q Chen', 'CS').
         """
-        # Copy the DataFrame so filtering does not mutate the original table
+        # Work on a copy so filtering never mutates schedule_df
         df = schedule_df.copy()
 
-        # Filter rows when keywords are supplied
+        # Filter rows across all columns when keywords are supplied
         if keywords.strip():
-            # Split keywords by spaces or commas into individual search terms
-            terms = [t.strip() for t in keywords.replace(",", " ").split() if t.strip()]
-            # Start with all rows False
+            # Split on commas first so multi-word queries like 'BIOL 100L' or 'Q Chen' stay intact
+            if "," in keywords:
+                terms = [t.strip() for t in keywords.split(",") if t.strip()]
+            else:
+                terms = [keywords.strip()]
+
+            # Build OR mask across all columns for all requested terms
             mask = pd.Series(False, index=df.index)
-            # Mark rows True if any column contains any search term (case-insensitive)
             for term in terms:
                 term_mask = df.apply(
                     lambda row: row.astype(str).str.contains(term, case=False, na=False).any(),
                     axis=1,
                 )
                 mask = mask | term_mask
-            # Apply filter if at least one row matched
+
             matched = df[mask]
             if not matched.empty:
                 df = matched
 
-        # Return up to 250 matching rows as CSV text for Gemini to inspect
-        return df.head(250).to_csv(index=False)
+        # Return up to 100 matching rows as CSV so tool responses stay compact
+        csv_output = df.head(100).to_csv(index=False)
+        return f"Total matching rows: {len(df)} (showing up to 100)\n{csv_output}"
 
-    # Bind the tool to Gemini so it can call query_class_schedule automatically
+    # Bind the tool to Gemini
     llm_with_tools = llm.bind_tools([query_class_schedule])
 
-    # All 6 required questions from Part 4 of the assignment
+    # All 6 required questions from Part 4
     questions = [
         "How many BIOL 100L labs are there?",
         "How many BIOL 100L labs have available space?",
@@ -218,35 +329,37 @@ def run_part4_schedule_tool(llm: ChatGoogleGenerativeAI) -> None:
         "Create a schedule to take CS 250, MATH 245, MATH 254, PHYS 196, PHYS 196L, STAT 250.",
     ]
 
-    # Answer each question using a tool-calling loop
+    # Run each Part 4 question with a tool-calling loop
     for idx, q in enumerate(questions, start=1):
-        # Start a fresh message list for each question
         messages = [
             {
                 "role": "system",
                 "content": (
-                    "You are an SDSU scheduling assistant. Always call query_class_schedule "
-                    "to check exact schedule rows before answering. Verify there are no day/time "
-                    "conflicts when building schedules."
+                    "You are an SDSU scheduling assistant. Call query_class_schedule once or "
+                    "twice with focused keywords to inspect the Fall 2025 CSV rows, then provide "
+                    "your complete final answer directly without extra unnecessary tool loops. "
+                    "When building schedules, list course, section/class number, days, and times, "
+                    "and confirm there are no day/time overlaps."
                 ),
             },
             {"role": "user", "content": q},
         ]
 
         final_text = "Could not finish within tool step limit."
-        # Allow up to 4 tool-call turns per question
-        for _ in range(4):
-            # Ask Gemini for a response or tool call(s)
-            ai_msg = llm_with_tools.invoke(messages)
-            # Save Gemini's message in the conversation history
+
+        # Allow up to 8 tool turns per question
+        for _ in range(8):
+            # Call Gemini through retry helper
+            ai_msg = invoke_with_retry(llm_with_tools, messages)
+            # Append Gemini's response to history
             messages.append(ai_msg)
 
-            # If Gemini did not request any tool calls, store the final text and break
+            # Stop once Gemini returns a final answer with no tool calls
             if not ai_msg.tool_calls:
-                final_text = ai_msg.content
+                final_text = extract_text(ai_msg.content)
                 break
 
-            # Execute each tool call Gemini requested and append the tool result
+            # Execute requested tool calls and return results
             for call in ai_msg.tool_calls:
                 result = query_class_schedule.invoke(call.get("args", {}))
                 messages.append(
@@ -257,27 +370,26 @@ def run_part4_schedule_tool(llm: ChatGoogleGenerativeAI) -> None:
                     }
                 )
 
-        # Print the question and final Gemini answer
+            # Short pause between tool turns on free tier
+            time.sleep(2)
+
         print("\n" + "=" * 75)
         print(f"[Part 4 Q{idx}] {q}")
         print(final_text)
-        # Brief pause between questions on free tier
-        time.sleep(2)
+        time.sleep(5)
 
 
 def main() -> None:
     """Entry point that runs Parts 2, 3, and 4 sequentially using free local embeddings + Gemini."""
-    # Check that GEMINI_API_KEY (or GOOGLE_API_KEY) is set in the environment
+    # Check for GEMINI_API_KEY or GOOGLE_API_KEY
     api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
     assert api_key, "Missing GEMINI_API_KEY (or GOOGLE_API_KEY) environment variable."
-
-    # Normalize so both GEMINI_API_KEY and GOOGLE_API_KEY work seamlessly
     os.environ.setdefault("GOOGLE_API_KEY", api_key)
 
-    # Initialize Gemini chat model with temperature=0 for consistent answers
-    llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0)
+    # Omit temperature=0 so gemini-3.5-flash-lite does not emit a fixed-sampling UserWarning
+    llm = ChatGoogleGenerativeAI(model="gemini-3.5-flash-lite")
 
-    # Part 2: Build Chroma store with free local embeddings and check chunk relevance
+    # Part 2: Build or load Chroma store with free local embeddings and check chunk relevance
     vectorstore = build_vector_store(PDF_PATH)
     evaluate_chunk_relevance(vectorstore)
 
@@ -288,6 +400,6 @@ def main() -> None:
     run_part4_schedule_tool(llm)
 
 
-# Only run main() when this file is executed directly as a script
+# Only run main() when executed directly
 if __name__ == "__main__":
     main()
