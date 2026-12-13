@@ -50,10 +50,10 @@ SCHEDULE_URL = "https://eli.sdsu.edu/courses/spring26/cs668/assignments/sciences
 
 def extract_text(content) -> str:
     """Convert LangChain message content (string or list of block dicts) into clean text."""
-    # If content is already a string, return it directly
+    # Return plain strings right away
     if isinstance(content, str):
         return content
-    # If content is a list of blocks (e.g., [{'type': 'text', 'text': '...'}]), join text parts
+    # Extract text from list-of-block responses (common in newer LangChain Google responses)
     if isinstance(content, list):
         parts = []
         for block in content:
@@ -62,19 +62,19 @@ def extract_text(content) -> str:
             elif isinstance(block, str):
                 parts.append(block)
         return "\n".join(p for p in parts if p).strip()
-    # Fallback to string conversion for any other type
+    # Fallback conversion for any other type
     return str(content)
 
 
 def invoke_with_retry(callable_fn, payload, max_retries: int = 4, base_wait: float = 12.0):
     """Call a LangChain runnable (.invoke) and wait + retry automatically on 429 rate limits."""
-    # Try up to max_retries + 1 total attempts
+    # Attempt up to max_retries + 1 times
     for attempt in range(max_retries + 1):
         try:
-            # Execute the model or chain call and return the result on success
+            # Execute the runnable and return on success
             return callable_fn.invoke(payload)
         except Exception as exc:
-            # Lowercase error text to detect rate-limit / quota responses
+            # Lowercase error message to check for quota/rate-limit errors
             err_text = str(exc).lower()
             is_rate_limit = (
                 "429" in err_text
@@ -82,10 +82,10 @@ def invoke_with_retry(callable_fn, payload, max_retries: int = 4, base_wait: flo
                 or "rate limit" in err_text
                 or "quota" in err_text
             )
-            # Re-raise if it is not a rate limit or retries are exhausted
+            # Re-raise non-rate-limit errors or if retries are exhausted
             if not is_rate_limit or attempt == max_retries:
                 raise
-            # Back off progressively so the 60-second quota window resets
+            # Linear backoff gives the per-minute rate bucket time to reset
             wait_seconds = base_wait * (attempt + 1)
             print(
                 f"[Rate Limit Retry {attempt + 1}/{max_retries}] "
@@ -260,7 +260,7 @@ def run_part3_rag(vectorstore: Chroma, llm: ChatGoogleGenerativeAI) -> None:
         print(f"RAG Answer   : {answer}")
         print(f"Ground Truth : {item['ground_truth']}")
         print(f"Pages Used   : {pages}")
-        time.sleep(2)
+        time.sleep(0.5)
 
 
 def load_schedule_csv(url: str) -> pd.DataFrame:
@@ -271,6 +271,8 @@ def load_schedule_csv(url: str) -> pd.DataFrame:
     # Parse CSV into a pandas DataFrame and strip whitespace from column names
     df = pd.read_csv(StringIO(resp.text))
     df.columns = [c.strip() for c in df.columns]
+    # Replace NaNs with "" before .astype(str) so " ".join never hits a float value
+    df["_search_text"] = df.fillna("").astype(str).agg(" ".join, axis=1).str.lower()
     return df
 
 
@@ -279,42 +281,57 @@ def run_part4_schedule_tool(llm: ChatGoogleGenerativeAI) -> None:
     # Download the schedule CSV once
     schedule_df = load_schedule_csv(SCHEDULE_URL)
     print(f"\n[Part 4] Loaded {len(schedule_df)} rows from {SCHEDULE_URL}")
-    print(f"[Part 4] Columns: {list(schedule_df.columns)}")
+    print(f"[Part 4] Columns: {[c for c in schedule_df.columns if c != '_search_text']}")
 
     @tool
     def query_class_schedule(keywords: str = "") -> str:
-        """Search the Fall 2025 class schedule CSV by course, level, or instructor.
+        """Search the Fall 2025 class schedule CSV by subject, course number, level, or instructor.
 
-        Pass comma-separated terms (e.g., 'CS 250, MATH 245, MATH 254, PHYS 196, PHYS 196L, STAT 250')
-        or a single term (e.g., 'BIOL 100L', 'Q Chen', 'CS').
+        Examples: 'CS 500, CS 600', 'BIOL 100L', 'Q Chen',
+        or 'CS 250, MATH 245, MATH 254, PHYS 196, PHYS 196L, STAT 250'.
         """
-        # Work on a copy so filtering never mutates schedule_df
+        # Copy DataFrame so filtering never mutates schedule_df
         df = schedule_df.copy()
 
-        # Filter rows across all columns when keywords are supplied
+        # Keep only relevant display columns and exclude internal _search_text from output
+        keep_cols = [
+            c for c in [
+                "Class Nbr", "Subject", "Catalog Nbr", "Title", "Class Section",
+                "Component", "Standard Meeting Pattern", "Meeting Start", "Meeting End",
+                "Last Name", "Enrollment Capacity", "Enrollment Total", "Instruction Mode"
+            ] if c in df.columns
+        ]
+
         if keywords.strip():
-            # Split on commas first so multi-word queries like 'BIOL 100L' or 'Q Chen' stay intact
-            if "," in keywords:
-                terms = [t.strip() for t in keywords.split(",") if t.strip()]
-            else:
-                terms = [keywords.strip()]
+            # Split comma-separated terms so each course/level/instructor is evaluated cleanly
+            groups = [g.strip() for g in keywords.split(",") if g.strip()]
+            combined_mask = pd.Series(False, index=df.index)
 
-            # Build OR mask across all columns for all requested terms
-            mask = pd.Series(False, index=df.index)
-            for term in terms:
-                term_mask = df.apply(
-                    lambda row: row.astype(str).str.contains(term, case=False, na=False).any(),
-                    axis=1,
-                )
-                mask = mask | term_mask
+            for grp in groups:
+                parts = grp.split()
+                # Match "<SUBJECT> <CATALOG_OR_LEVEL>" directly against Subject and Catalog Nbr
+                if len(parts) == 2 and "Subject" in df.columns and "Catalog Nbr" in df.columns:
+                    subj, num_or_level = parts[0], parts[1]
+                    subj_match = df["Subject"].fillna("").astype(str).str.strip().str.casefold() == subj.casefold()
+                    cat_series = df["Catalog Nbr"].fillna("").astype(str).str.strip()
+                    # Match course level prefix (e.g., "500" -> starts with "5", "600" -> starts with "6")
+                    if num_or_level in {"100", "200", "300", "400", "500", "600", "700"}:
+                        cat_match = cat_series.str.startswith(num_or_level[0])
+                    else:
+                        cat_match = cat_series.str.casefold() == num_or_level.casefold()
+                    combined_mask = combined_mask | (subj_match & cat_match)
+                else:
+                    # Fast vectorized search across prebuilt lowercase text column
+                    token_mask = df["_search_text"].str.contains(grp.lower(), na=False, regex=False)
+                    combined_mask = combined_mask | token_mask
 
-            matched = df[mask]
+            matched = df[combined_mask]
             if not matched.empty:
                 df = matched
 
-        # Return up to 100 matching rows as CSV so tool responses stay compact
-        csv_output = df.head(100).to_csv(index=False)
-        return f"Total matching rows: {len(df)} (showing up to 100)\n{csv_output}"
+        # Return up to 120 matching rows as CSV so multi-course queries fit cleanly
+        trimmed = df[keep_cols].fillna("").head(120)
+        return f"Total matching rows: {len(df)} (showing up to 120)\n{trimmed.to_csv(index=False)}"
 
     # Bind the tool to Gemini
     llm_with_tools = llm.bind_tools([query_class_schedule])
@@ -331,15 +348,15 @@ def run_part4_schedule_tool(llm: ChatGoogleGenerativeAI) -> None:
 
     # Run each Part 4 question with a tool-calling loop
     for idx, q in enumerate(questions, start=1):
+        # Start fresh messages for each question with concise single-call guidance
         messages = [
             {
                 "role": "system",
                 "content": (
-                    "You are an SDSU scheduling assistant. Call query_class_schedule once or "
-                    "twice with focused keywords to inspect the Fall 2025 CSV rows, then provide "
-                    "your complete final answer directly without extra unnecessary tool loops. "
-                    "When building schedules, list course, section/class number, days, and times, "
-                    "and confirm there are no day/time overlaps."
+                    "Call query_class_schedule once with the course/subject terms, "
+                    "compute totals/counts directly from the returned rows, pick "
+                    "non-overlapping sections with exact days and times, and write "
+                    "the final answer right away."
                 ),
             },
             {"role": "user", "content": q},
@@ -370,13 +387,14 @@ def run_part4_schedule_tool(llm: ChatGoogleGenerativeAI) -> None:
                     }
                 )
 
-            # Short pause between tool turns on free tier
-            time.sleep(2)
+            # Brief pause between tool round-trips
+            time.sleep(0.5)
 
         print("\n" + "=" * 75)
         print(f"[Part 4 Q{idx}] {q}")
         print(final_text)
-        time.sleep(5)
+        # Brief pause between questions
+        time.sleep(2)
 
 
 def main() -> None:
