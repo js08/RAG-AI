@@ -1,57 +1,5 @@
-# # # Lets VS Code and Python run interactive Jupyter Notebook (.ipynb) files
-# # jupyter>=1.0.0
-
-# # # Provides tools to load PDFs and connect to the Chroma vector database
-# # langchain-community>=0.3.0
-
-# # # Splits long PDF pages into smaller overlapping text chunks
-# # langchain-text-splitters>=0.3.0
-
-# # # Core LangChain building blocks (prompts, output parsers, and @tool support)
-# # langchain-core>=0.3.0
-
-# # # Connects Python to OpenAI's embedding models and chat LLMs
-# # langchain-openai>=0.3.0
-
-# # # Stores text chunks as number vectors so we can search by meaning
-# # chromadb>=0.5.0
-
-# # # Reads raw text from every page of the SDSU Bulletin PDF
-# # pypdf>=4.0.0
-
-# # # Loads and filters the online Fall 2025 class schedule CSV like a spreadsheet
-# # pandas>=2.2.0
-
-# # # Downloads the class schedule CSV file from the SDSU web URL
-# # requests>=2.31.0
-
-
-
-# # Loads text page-by-page from PDFs and connects to Chroma
-# langchain-community>=0.3.0
-
-# # Splits long PDF text into smaller overlapping chunks
-# langchain-text-splitters>=0.3.0
-
-# # Core LangChain building blocks: prompts, output parsers, and @tool
-# langchain-core>=0.3.0
-
-# # Connects Python to Google Gemini embedding and chat models
-# langchain-google-genai>=4.0.0
-
-# # Stores chunk vectors locally for fast similarity search
-# chromadb>=0.5.0
-
-# # Extracts text from PDF files
-# pypdf>=4.0.0
-
-# # Loads and filters the online CSV class schedule like a table
-# pandas>=2.2.0
-
-# # Downloads the CSV file from the SDSU web URL
-# requests>=2.31.0
-
-
+# Loads key=value variables from a local .env file
+python-dotenv>=1.0.0
 
 # Loads text page-by-page from PDFs and connects to Chroma
 langchain-community>=0.3.0
@@ -65,7 +13,7 @@ langchain-core>=0.3.0
 # Connects Python to Google Gemini chat models
 langchain-google-genai>=4.0.0
 
-# Runs free local open-source embedding models on your PC (no API quota limits)
+# Runs free local open-source embedding models (no API quota limits)
 langchain-huggingface>=0.1.0
 sentence-transformers>=3.0.0
 
@@ -80,3 +28,7 @@ pandas>=2.2.0
 
 # Downloads the CSV file from the SDSU web URL
 requests>=2.31.0
+
+# HuggingFace dataset container & RAGAS evaluation metrics
+datasets>=2.16.0
+ragas

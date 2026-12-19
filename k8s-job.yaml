@@ -1,0 +1,40 @@
+# Batch API is used because this script runs once and exits (not a 24/7 web server)
+apiVersion: batch/v1
+# Kubernetes Job resource
+kind: Job
+metadata:
+  # Name of the Job inside your EKS namespace
+  name: sdsu-rag-job
+spec:
+  # Retry at most once if the container fails
+  backoffLimit: 1
+  template:
+    spec:
+      # Do not restart the container automatically after it finishes
+      restartPolicy: Never
+      containers:
+        - name: sdsu-rag-container
+          # Replace with your Amazon ECR image URI
+          image: <ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/sdsu-rag-app:latest
+          # Always pull the latest image tag from ECR
+          imagePullPolicy: Always
+          # Inject GEMINI_API_KEY from a Kubernetes Secret
+          env:
+            - name: GEMINI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: sdsu-rag-secrets
+                  key: GEMINI_API_KEY
+            # Point cache and Chroma persistence into /app/artifacts
+            - name: CHUNKS_CACHE_PATH
+              value: "/app/artifacts/bulletin_chunks.json"
+            - name: CHROMA_PERSIST_DIR
+              value: "/app/artifacts/chroma_sdsu_bulletin"
+          # Memory/CPU guardrails for local embeddings + Chroma
+          resources:
+            requests:
+              memory: "2Gi"
+              cpu: "500m"
+            limits:
+              memory: "4Gi"
+              cpu: "2"

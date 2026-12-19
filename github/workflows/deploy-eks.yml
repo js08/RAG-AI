@@ -1,0 +1,103 @@
+# Human-readable name shown in the GitHub Actions tab
+name: Build, Push to ECR, and Run EKS Job
+
+# Controls when this workflow automatically starts
+on:
+  # Trigger automatically whenever code is pushed to the main branch
+  push:
+    branches:
+      - main
+  # Also add a "Run workflow" button in GitHub so you can trigger it manually
+  workflow_dispatch:
+
+# Environment variables shared across all steps in this workflow
+env:
+  # AWS region where your ECR repository and EKS cluster live
+  AWS_REGION: us-east-1
+  # Name of your Amazon ECR repository
+  ECR_REPOSITORY: sdsu-rag-app
+  # Name of your Amazon EKS cluster
+  EKS_CLUSTER_NAME: sdsu-eks-cluster
+  # Path to the Kubernetes Job manifest inside your repo
+  JOB_MANIFEST_PATH: k8s/job.yaml
+
+# One or more machines/runners that execute your workflow steps
+jobs:
+  deploy:
+    # Run on a fresh Ubuntu Linux virtual machine hosted by GitHub
+    runs-on: ubuntu-latest
+
+    # Permissions needed so GitHub can request short-lived AWS credentials via OIDC
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      # Step 1: Download your repository code onto the GitHub runner
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Step 2: Authenticate with AWS (OIDC role is preferred over long-lived access keys)
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          # IAM Role ARN configured in AWS to trust GitHub Actions OIDC
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          # Region used for ECR and EKS API calls
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Step 3: Log Docker into your private Amazon ECR registry
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # Step 4: Build the Docker image and push it tagged with the Git commit SHA
+      - name: Build and push Docker image to ECR
+        uses: docker/build-push-action@v6
+        with:
+          # Build context folder (repository root where Dockerfile lives)
+          context: .
+          # Upload the built image to ECR
+          push: true
+          # Tag with the exact commit SHA so every EKS run is traceable
+          tags: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+
+      # Step 5: Install kubectl and AWS CLI helpers needed to talk to EKS
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v4
+
+      # Step 6: Point kubectl at your Amazon EKS cluster
+      - name: Update kubeconfig for EKS
+        run: aws eks update-kubeconfig --region ${{ env.AWS_REGION }} --name ${{ env.EKS_CLUSTER_NAME }}
+
+      # Step 7: Replace the image placeholder in k8s/job.yaml with the exact pushed tag
+      - name: Inject new ECR image URI into Job manifest
+        run: |
+          # Build the full ECR image URI including the commit SHA tag
+          IMAGE_URI="${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}"
+          # Replace the placeholder image line in a temporary copy of job.yaml
+          sed "s|image: .*|image: ${IMAGE_URI}|g" ${{ env.JOB_MANIFEST_PATH }} > /tmp/job-rendered.yaml
+
+      # Step 8: Ensure the Kubernetes Secret for Gemini exists or stays updated
+      - name: Sync Gemini API key Secret in EKS
+        run: |
+          # Create or replace the Secret without storing the key in Git or YAML
+          kubectl create secret generic sdsu-rag-secrets \
+            --from-literal=GEMINI_API_KEY="${{ secrets.GEMINI_API_KEY }}" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      # Step 9: Delete any prior Job with the same name so Kubernetes accepts a fresh run
+      - name: Recreate and apply EKS Job
+        run: |
+          # Remove the previous Job (and its pods) if it already exists
+          kubectl delete job sdsu-rag-job --ignore-not-found=true
+          # Apply the newly rendered Job manifest to start the run
+          kubectl apply -f /tmp/job-rendered.yaml
+
+      # Step 10: Wait until the Job finishes and fail the workflow if it errors
+      - name: Wait for EKS Job completion
+        run: kubectl wait --for=condition=complete --timeout=30m job/sdsu-rag-job
+
+      # Step 11: Print the Job logs into GitHub Actions so you can inspect RAGAS output
+      - name: Print EKS Job logs
+        run: kubectl logs -l job-name=sdsu-rag-job --tail=200
